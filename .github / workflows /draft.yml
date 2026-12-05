@@ -3,9 +3,19 @@ on:
   schedule:
     - cron: "0 4 * * *"
     - cron: "0 13 * * *"
+    - cron: "*/20 4-18 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "draft or poll"
+        type: choice
+        options:
+          - poll
+          - draft
+        default: poll
 jobs:
   draft:
+    if: github.event.schedule == '0 4 * * *' || github.event.schedule == '0 13 * * *' || inputs.mode == 'draft'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,4 +31,21 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           START_DATE: ${{ vars.START_DATE }}
+  poll:
+    if: github.event.schedule == '*/20 4-18 * * *' || inputs.mode == 'poll'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    concurrency:
+      group: poll
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install requests
+      - run: python bot.py poll
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+          TELEGRAM_CHANNEL: ${{ secrets.TELEGRAM_CHANNEL }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
           
