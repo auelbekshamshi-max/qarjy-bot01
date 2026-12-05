@@ -44,6 +44,8 @@ def tg(method, **params):
     r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=params, timeout=40)
     data = r.json()
     if not data.get("ok"):
+        if method == "answerCallbackQuery":
+            return None  # кешіккен батырма жауабы ескіреді, бұл қате емес
         raise RuntimeError(f"Telegram {method}: {data.get('description')}")
     return data["result"]
 
