@@ -21,7 +21,7 @@ DISCLAIMER = "ℹ️ Білім беру мақсатында, инвестиц�
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("TELEGRAM_OWNER_ID", "0") or 0)
-CHANNEL = os.environ.get("TELEGRAM_CHANNEL", "")
+CHANNEL = os.environ.get("TELEGRAM_CHANNEL") or "@qarjy_sauat"  # арна аты ашық, әдепкі мән кодта тұр
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash"
 THREADS_TOKEN = os.environ.get("THREADS_ACCESS_TOKEN", "")
