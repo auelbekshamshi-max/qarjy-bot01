@@ -17,6 +17,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - name: check
+        run: |
+          B="https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN"
+          ME=$(curl -s "$B/getMe" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['result']['username'] if d.get('ok') else d)")
+          CH=$(curl -s "$B/getChat?chat_id=$TELEGRAM_CHANNEL" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['result']['username'] if d.get('ok') else d)")
+          AD=$(curl -s "$B/getChatAdministrators?chat_id=$TELEGRAM_CHANNEL" | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['user'].get('username') for a in d['result']] if d.get('ok') else d)")
+          curl -s "$B/sendMessage" --data-urlencode "chat_id=$TELEGRAM_OWNER_ID" --data-urlencode "text=ТЕКСЕРУ | бот: $ME | арна: $CH | әкімшілер: $AD | арна мәні: $TELEGRAM_CHANNEL" > /dev/null
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+          TELEGRAM_CHANNEL: "@qarjy_sauat_kz"
       - run: python bot.py draft
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
