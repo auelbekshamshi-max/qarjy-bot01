@@ -50,21 +50,41 @@ def tg(method, **params):
     return data["result"]
 
 
-def gemini(prompt):
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"]
+
+
+def _gemini_call(model, prompt):
     r = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
         json={
             "systemInstruction": {"parts": [{"text": SYSTEM}]},
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.7},
         },
-        timeout=90,
+        timeout=(10, 60),
     )
     if r.status_code != 200:
-        raise RuntimeError(f"Gemini {r.status_code}: {r.text[:200]}")
+        raise RuntimeError(f"Gemini {model} {r.status_code}: {r.text[:150]}")
     parts = r.json()["candidates"][0]["content"]["parts"]
-    return "".join(p.get("text", "") for p in parts).strip()
+    text = "".join(p.get("text", "") for p in parts).strip()
+    if not text:
+        raise RuntimeError(f"Gemini {model}: бос жауап")
+    return text
+
+
+def gemini(prompt):
+    """Негізгі модель баяу/қолжетімсіз болса, қайталап, қосалқы модельдерге көшеді."""
+    models = [GEMINI_MODEL] + [m for m in FALLBACK_MODELS if m != GEMINI_MODEL]
+    last = None
+    for model in models:
+        for attempt in range(2):
+            try:
+                return _gemini_call(model, prompt)
+            except Exception as ex:
+                last = ex
+                time.sleep(3)
+    raise RuntimeError(f"Gemini жауап бермеді: {str(last)[:200]}")
 
 
 def threads_publish(text):
@@ -85,6 +105,9 @@ def notify(text):
     tg("sendMessage", chat_id=OWNER_ID, text=text[:4000])
 
 
+DRAFT_IDS = []  # осы іске қосуда жіберілген жоба хабарламалары
+
+
 def keyboard():
     return {"inline_keyboard": [
         [{"text": "✅ Telegram + Threads", "callback_data": "both"}],
@@ -97,7 +120,9 @@ def send_draft(header, post):
     over = len(post) - THREADS_LIMIT
     warn = f"\n⚠️ Threads үшін {over} таңба артық. Қысқартып, осы хабарламаға жауап беріңіз." if over > 0 else ""
     text = f"{header} · {len(post)}/{THREADS_LIMIT} таңба{warn}{MARK}{post}"
-    tg("sendMessage", chat_id=OWNER_ID, text=text, reply_markup=keyboard())
+    res = tg("sendMessage", chat_id=OWNER_ID, text=text, reply_markup=keyboard())
+    DRAFT_IDS.append(res["message_id"])
+    return res["message_id"]
 
 
 # ---------- жоба жасау ----------
@@ -133,7 +158,7 @@ def shorten_to(post, limit):
     return gemini(f"Мына постты мағынасын сақтап, {limit} таңбадан қысқа етіп қайта жаз:\n\n{post}")
 
 
-def cmd_draft():
+def make_draft():
     from plan import PLAN, INVEST_FROM_DAY
     if not START_DATE:
         raise SystemExit("START_DATE орнатылмаған")
@@ -187,6 +212,64 @@ def cmd_draft():
     send_draft(f"📰 Жаңалық, {slot}", post)
 
 
+# ---------- мақұлдауды күту ----------
+
+WAIT_MINUTES = int(os.environ.get("WAIT_MINUTES") or 20)
+
+
+def wait_for_approval():
+    """Жобаны жібергеннен кейін батырма басылғанша күтіп, басқан бойда жариялайды."""
+    deadline = time.time() + WAIT_MINUTES * 60
+    offset = None
+    finished = None
+    while time.time() < deadline and finished is None:
+        params = {"timeout": 25, "allowed_updates": ["callback_query", "message"]}
+        if offset:
+            params["offset"] = offset
+        try:
+            updates = tg("getUpdates", **params)
+        except Exception as ex:
+            print(f"getUpdates error: {ex}")
+            time.sleep(5)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            try:
+                if "callback_query" in u:
+                    mid = handle_callback(u["callback_query"])
+                    if mid in DRAFT_IDS and finished is None:
+                        finished = mid
+                elif "message" in u:
+                    handle_message(u["message"])
+            except Exception as ex:
+                print(f"error: {ex}")
+                try:
+                    notify(f"⚠️ Қате: {ex}")
+                except Exception:
+                    pass
+    if offset:
+        try:
+            tg("getUpdates", offset=offset, timeout=0)  # өңделгенді растау
+        except Exception:
+            pass
+    for mid in DRAFT_IDS:
+        if mid != finished:
+            try:
+                tg("editMessageReplyMarkup", chat_id=OWNER_ID, message_id=mid,
+                   reply_markup={"inline_keyboard": []})
+            except Exception:
+                pass
+    if finished is None:
+        notify(f"⏰ {WAIT_MINUTES} минут күттім, батырма басылмады. Жоба жарияланбады. "
+               "Келесі жоба кестеде келеді немесе Actions → Run workflow арқылы жаңасын жасаңыз.")
+
+
+def cmd_draft():
+    make_draft()
+    if DRAFT_IDS:
+        wait_for_approval()
+
+
 # ---------- мақұлдауды өңдеу ----------
 
 def finish(msg, status, buttons=None):
@@ -204,6 +287,7 @@ def handle_callback(cq):
     text = msg.get("text", "")
     if MARK not in text:
         tg("answerCallbackQuery", callback_query_id=cq["id"])
+        notify("⚠️ Батырма басылды, бірақ жоба хабарламасының пішімі танылмады. Жаңа жоба жасап көріңіз.")
         return
     post = text.split(MARK, 1)[1].strip()
     action = cq["data"]
@@ -211,7 +295,7 @@ def handle_callback(cq):
     if action == "skip":
         tg("answerCallbackQuery", callback_query_id=cq["id"], text="Өткізілді")
         finish(msg, "❌ Өткізілді")
-        return
+        return msg["message_id"]
     if action in ("both", "threads") and len(post) > THREADS_LIMIT:
         tg("answerCallbackQuery", callback_query_id=cq["id"], show_alert=True,
            text=f"Threads үшін {len(post) - THREADS_LIMIT} таңба артық. Қысқартып, жауап беріңіз.")
@@ -230,6 +314,7 @@ def handle_callback(cq):
             return
     done = {"both": "✅ Telegram + Threads", "tg": "✅ Telegram", "threads": "✅ Threads"}[action]
     finish(msg, f"{done}: жарияланды")
+    return msg["message_id"]
 
 
 def handle_message(m):
@@ -243,6 +328,15 @@ def handle_message(m):
 
 def cmd_poll():
     updates = tg("getUpdates", timeout=0, allowed_updates=["callback_query", "message"])
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    clicks = sum(1 for u in updates if "callback_query" in u)
+    print(f"updates={len(updates)} clicks={clicks} manual={manual}")
+    if manual:
+        if clicks:
+            notify(f"🔎 Poll іске қосылды: {clicks} батырма басуы табылды, өңделуде.")
+        else:
+            notify("🔎 Poll іске қосылды, бірақ басылған батырма табылмады. "
+                   "Жобадағы батырманы қайта басып, poll-ды тағы іске қосыңыз.")
     last = None
     for u in updates:
         last = u["update_id"]
@@ -252,6 +346,7 @@ def cmd_poll():
             elif "message" in u:
                 handle_message(u["message"])
         except Exception as ex:
+            print(f"error: {ex}")
             try:
                 notify(f"⚠️ Қате: {ex}")
             except Exception:
@@ -263,7 +358,14 @@ def cmd_poll():
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "draft":
-        cmd_draft()
+        try:
+            cmd_draft()
+        except Exception as ex:
+            try:
+                notify(f"⚠️ Жоба жасалмады: {str(ex)[:300]}")
+            except Exception:
+                pass
+            raise
     elif cmd == "poll":
         cmd_poll()
     else:
