@@ -1,13 +1,15 @@
 """Қаржы арнасына арналған жартылай автоматты бот.
 
-draft  -> жоба жасап, иесіне Telegram-ға мақұлдауға жібереді
+draft  -> жоба жасап (сурет-карточка + ресми дереккөзбен), иесіне Telegram-ға мақұлдауға жібереді
 poll   -> батырма басылғанын тексеріп, мақұлданғанды жариялайды
 """
 import calendar
 import datetime
 import html
+import json
 import os
 import re
+import subprocess
 import sys
 import time
 from zoneinfo import ZoneInfo
@@ -17,7 +19,9 @@ import requests
 TZ = ZoneInfo("Asia/Almaty")
 MARK = "\n———\n"          # жоба мен тақырыпты бөліп тұратын белгі
 THREADS_LIMIT = 500
+CAPTION_LIMIT = 1024      # Telegram фото тақырыбының шегі
 DISCLAIMER = "ℹ️ Білім беру мақсатында, инвестициялық кеңес емес."
+NO_SOURCE_WARN = "⚠️ Ресми дереккөз жоқ: жариялар алдында тексеріңіз"
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("TELEGRAM_OWNER_ID", "0") or 0)
@@ -28,6 +32,12 @@ THREADS_TOKEN = os.environ.get("THREADS_ACCESS_TOKEN", "")
 THREADS_USER_ID = os.environ.get("THREADS_USER_ID", "")
 START_DATE = os.environ.get("START_DATE", "")
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+CARDS_DIR = os.path.join(HERE, "cards")
+CARD_RE = re.compile(r"🖼 ([\w\-]+)")
+REPO = os.environ.get("GITHUB_REPOSITORY", "")          # Actions ішінде өздігінен беріледі
+BRANCH = os.environ.get("GITHUB_REF_NAME") or "main"
+
 SYSTEM = (
     "Сен қазақстандық қарапайым халыққа арналған қаржы арнасының авторысың. "
     "Тек қазақ тілінде, қарапайым, түсінікті тілмен жаз. Күрделі терминді бірден түсіндір. "
@@ -35,6 +45,7 @@ SYSTEM = (
     "Пайда немесе табыс уәде ЕТПЕ. "
     "Нақты сандарды, лимиттерді, пайыздарды, заң баптарын өзің ойлап таппа: "
     "мәтінде берілмесе, «ресми сайттан тексеріңіз» деп жаз. "
+    "Дереккөз сілтемесін өзің жазба, оны бот соңына өзі қосады. "
     "Постта көп дегенде 1-2 эмодзи және көп дегенде 2 хэштег болсын. "
     "Тек пост мәтінін қайтар, түсініктеме немесе тырнақша қоспа."
 )
@@ -48,6 +59,22 @@ def tg(method, **params):
             return None  # кешіккен батырма жауабы ескіреді, бұл қате емес
         raise RuntimeError(f"Telegram {method}: {data.get('description')}")
     return data["result"]
+
+
+def tg_photo(chat_id, path, caption="", reply_markup=None):
+    """Суретті файл ретінде жүктеп жібереді (хостинг керек емес)."""
+    data = {"chat_id": chat_id}
+    if caption:
+        data["caption"] = caption[:CAPTION_LIMIT]
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup)
+    with open(path, "rb") as f:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+                          data=data, files={"photo": f}, timeout=60)
+    res = r.json()
+    if not res.get("ok"):
+        raise RuntimeError(f"Telegram sendPhoto: {res.get('description')}")
+    return res["result"]
 
 
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"]
@@ -87,18 +114,108 @@ def gemini(prompt):
     raise RuntimeError(f"Gemini жауап бермеді: {str(last)[:200]}")
 
 
-def threads_publish(text):
+# ---------- сурет-карточка ----------
+
+def card_path(name):
+    return os.path.join(CARDS_DIR, f"{name}.jpg")
+
+
+def card_url(name):
+    """Threads суретті осы ашық сілтеме арқылы алады (репо public болуы керек)."""
+    return f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/cards/{name}.jpg" if REPO else ""
+
+
+def _git(*args):
+    return subprocess.run(["git", *args], cwd=HERE, capture_output=True, text=True, timeout=90)
+
+
+def push_cards(message):
+    """Жаңа карточканы репоға жүктейді, сонда Threads оны ашық сілтемемен ала алады."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    try:
+        cutoff = (datetime.date.today() - datetime.timedelta(days=14)).isoformat()
+        for fn in os.listdir(CARDS_DIR):  # 14 күннен ескі карточкаларды өшіреміз
+            if fn[:10] < cutoff:
+                os.remove(os.path.join(CARDS_DIR, fn))
+        _git("config", "user.name", "qarjy-bot")
+        _git("config", "user.email", "bot@users.noreply.github.com")
+        _git("add", "-A", "cards")
+        if _git("diff", "--staged", "--quiet").returncode == 0:
+            return
+        _git("commit", "-m", message)
+        res = _git("push")
+        if res.returncode != 0:
+            _git("pull", "--rebase", "--autostash")
+            res = _git("push")
+        if res.returncode != 0:
+            print("git push қатесі:", res.stderr[-300:])
+    except Exception as ex:
+        print(f"push_cards қатесі: {ex}")
+
+
+def build_card(name, title, kicker, source_label=""):
+    """Карточканы жасайды, сәтсіз болса None қайтарады (пост суретсіз жалғасады)."""
+    try:
+        from card import make_card
+        make_card(card_path(name), title, kicker, CHANNEL, source_label)
+        return name
+    except Exception as ex:
+        print(f"Карточка жасалмады: {ex}")
+        return None
+
+
+# ---------- Threads ----------
+
+def _threads_once(text, image_url=None):
     base = f"https://graph.threads.net/v1.0/{THREADS_USER_ID}"
-    r = requests.post(f"{base}/threads", data={
-        "media_type": "TEXT", "text": text, "access_token": THREADS_TOKEN}, timeout=40)
+    data = {"media_type": "IMAGE" if image_url else "TEXT", "text": text, "access_token": THREADS_TOKEN}
+    if image_url:
+        data["image_url"] = image_url
+    r = requests.post(f"{base}/threads", data=data, timeout=40)
     if r.status_code != 200:
         raise RuntimeError(f"Threads create {r.status_code}: {r.text[:200]}")
-    creation_id = r.json()["id"]
-    time.sleep(5)
+    cid = r.json()["id"]
+    for _ in range(14):  # контейнер дайын болғанша күтеміз
+        time.sleep(5)
+        s = requests.get(f"https://graph.threads.net/v1.0/{cid}",
+                         params={"fields": "status,error_message", "access_token": THREADS_TOKEN},
+                         timeout=30).json()
+        st = s.get("status")
+        if st == "FINISHED" or st is None:
+            break
+        if st in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Threads контейнер {st}: {s.get('error_message', '')[:150]}")
     r = requests.post(f"{base}/threads_publish", data={
-        "creation_id": creation_id, "access_token": THREADS_TOKEN}, timeout=40)
+        "creation_id": cid, "access_token": THREADS_TOKEN}, timeout=40)
     if r.status_code != 200:
         raise RuntimeError(f"Threads publish {r.status_code}: {r.text[:200]}")
+
+
+def threads_publish(text, card=None):
+    """Суретпен жариялайды; сурет өтпесе, мәтінмен жариялап, соны хабарлайды. Ескертпе жолын қайтарады."""
+    if card and REPO:
+        try:
+            _threads_once(text, card_url(card))
+            return ""
+        except Exception as ex:
+            note = f"Threads-те суретсіз жарияланды (сурет қатесі: {str(ex)[:120]})"
+            _threads_once(text)
+            return note
+    _threads_once(text)
+    return ""
+
+
+def channel_publish(post, card=None):
+    path = card_path(card) if card else None
+    if path and os.path.exists(path):
+        if len(post) <= CAPTION_LIMIT:
+            tg_photo(CHANNEL, path, post)
+        else:
+            tg_photo(CHANNEL, path)
+            tg("sendMessage", chat_id=CHANNEL, text=post)
+    else:
+        tg("sendMessage", chat_id=CHANNEL, text=post)
 
 
 def notify(text):
@@ -116,11 +233,17 @@ def keyboard():
     ]}
 
 
-def send_draft(header, post):
+def send_draft(header, post, card=None, warn_source=False):
     over = len(post) - THREADS_LIMIT
     warn = f"\n⚠️ Threads үшін {over} таңба артық. Қысқартып, осы хабарламаға жауап беріңіз." if over > 0 else ""
-    text = f"{header} · {len(post)}/{THREADS_LIMIT} таңба{warn}{MARK}{post}"
-    res = tg("sendMessage", chat_id=OWNER_ID, text=text, reply_markup=keyboard())
+    if warn_source:
+        warn += f"\n{NO_SOURCE_WARN}"
+    marker = f" · 🖼 {card}" if card else ""
+    text = f"{header} · {len(post)}/{THREADS_LIMIT} таңба{marker}{warn}{MARK}{post}"
+    if card and os.path.exists(card_path(card)) and len(text) <= CAPTION_LIMIT:
+        res = tg_photo(OWNER_ID, card_path(card), text, keyboard())
+    else:
+        res = tg("sendMessage", chat_id=OWNER_ID, text=text, reply_markup=keyboard())
     DRAFT_IDS.append(res["message_id"])
     return res["message_id"]
 
@@ -134,7 +257,7 @@ def clean(s):
 
 def fetch_news(hours=30):
     import feedparser  # тек жаңалық режимінде керек
-    path = os.path.join(os.path.dirname(__file__), "feeds.txt")
+    path = os.path.join(HERE, "feeds.txt")
     urls = [l.strip() for l in open(path, encoding="utf-8") if l.strip() and not l.startswith("#")]
     cutoff = time.time() - hours * 3600
     items = []
@@ -158,8 +281,14 @@ def shorten_to(post, limit):
     return gemini(f"Мына постты мағынасын сақтап, {limit} таңбадан қысқа етіп қайта жаз:\n\n{post}")
 
 
+def domain(url):
+    m = re.match(r"https?://(?:www\.)?([^/]+)", url or "")
+    return m.group(1) if m else ""
+
+
 def make_draft():
     from plan import PLAN, INVEST_FROM_DAY
+    from sources import find_source
     if not START_DATE:
         raise SystemExit("START_DATE орнатылмаған")
     now = datetime.datetime.now(TZ)
@@ -169,20 +298,25 @@ def make_draft():
         print("Әлі басталмады")
         return
     slot = "таңертең" if morning else "кеш"
+    card_name = f"{now:%Y-%m-%d}-{'m' if morning else 'e'}"
 
     if day < len(PLAN):
         topic = PLAN[day][0 if morning else 1]
         extra = DISCLAIMER if day >= INVEST_FROM_DAY else ""
-        limit = THREADS_LIMIT - len(extra) - 20
+        src = find_source(topic)
+        tail = f"\n\nДереккөз ({src[0]}): {src[1]}" if src else ""
+        limit = THREADS_LIMIT - len(extra) - len(tail) - 20
         post = gemini(
             f"Тақырып: {topic}\n"
             f"Формат: {'қысқа оқу сабағы' if morning else 'қысқа кешкі пост (кеңес/миф/сұрақ-жауап/мысал/тест)'}.\n"
             f"Ұзындығы: {limit} таңбадан аспасын."
         )
-        post = shorten_to(post, limit)
+        post = shorten_to(post, limit) + tail
         if extra:
             post += "\n\n" + extra
-        send_draft(f"📝 {day + 1}-күн, {slot}: {topic}", post)
+        card = build_card(card_name, topic, f"{day + 1}-күн · {slot}", domain(src[1]) if src else "")
+        push_cards(f"card {card_name}") if card else None
+        send_draft(f"📝 {day + 1}-күн, {slot}: {topic}", post, card, warn_source=not src)
         return
 
     # жаңалық режимі
@@ -209,7 +343,10 @@ def make_draft():
         f"Тек осы мәтіндегі фактілерді қолдан. Ұзындығы: {max(limit, 120)} таңбадан аспасын."
     )
     post = shorten_to(post, max(limit, 120)) + tail
-    send_draft(f"📰 Жаңалық, {slot}", post)
+    title = item["title"] if len(item["title"]) <= 140 else item["title"][:137].rstrip() + "…"
+    card = build_card(card_name, title, f"Жаңалық · {slot}", domain(item["link"]))
+    push_cards(f"card {card_name}") if card else None
+    send_draft(f"📰 Жаңалық, {slot}", post, card)
 
 
 # ---------- мақұлдауды күту ----------
@@ -272,11 +409,28 @@ def cmd_draft():
 
 # ---------- мақұлдауды өңдеу ----------
 
-def finish(msg, status, buttons=None):
-    body = msg.get("text", "")
-    post = body.split(MARK, 1)[1] if MARK in body else body
-    tg("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
-       text=f"{status}{MARK}{post}", reply_markup={"inline_keyboard": buttons or []})
+def msg_text(msg):
+    """Мәтіндік хабарламада text, фотода caption болады."""
+    return msg.get("text") or msg.get("caption") or ""
+
+
+def card_of(text):
+    head = text.split(MARK, 1)[0]
+    m = CARD_RE.search(head)
+    return m.group(1) if m else None
+
+
+def finish(msg, status, buttons=None, card=None):
+    post = msg_text(msg).split(MARK, 1)[1] if MARK in msg_text(msg) else msg_text(msg)
+    head = status + (f" · 🖼 {card}" if card else "")
+    text = f"{head}{MARK}{post}"
+    markup = {"inline_keyboard": buttons or []}
+    if msg.get("photo"):
+        tg("editMessageCaption", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
+           caption=text[:CAPTION_LIMIT], reply_markup=markup)
+    else:
+        tg("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
+           text=text, reply_markup=markup)
 
 
 def handle_callback(cq):
@@ -284,12 +438,13 @@ def handle_callback(cq):
         tg("answerCallbackQuery", callback_query_id=cq["id"])
         return
     msg = cq["message"]
-    text = msg.get("text", "")
+    text = msg_text(msg)
     if MARK not in text:
         tg("answerCallbackQuery", callback_query_id=cq["id"])
         notify("⚠️ Батырма басылды, бірақ жоба хабарламасының пішімі танылмады. Жаңа жоба жасап көріңіз.")
         return
     post = text.split(MARK, 1)[1].strip()
+    card = card_of(text)
     action = cq["data"]
 
     if action == "skip":
@@ -303,27 +458,28 @@ def handle_callback(cq):
 
     tg("answerCallbackQuery", callback_query_id=cq["id"], text="Жариялануда...")
     if action in ("both", "tg"):
-        tg("sendMessage", chat_id=CHANNEL, text=post)
+        channel_publish(post, card)
+    note = ""
     if action in ("both", "threads"):
         try:
-            threads_publish(post)
+            note = threads_publish(post, card)
         except Exception as ex:
             retry = [[{"text": "🔁 Threads-ке қайта жіберу", "callback_data": "threads"}]]
-            note = "✅ Telegram-ға жарияланды, " if action == "both" else ""
-            finish(msg, f"{note}⚠️ Threads қатесі: {ex}", retry)
+            prefix = "✅ Telegram-ға жарияланды, " if action == "both" else ""
+            finish(msg, f"{prefix}⚠️ Threads қатесі: {ex}", retry, card)
             return
     done = {"both": "✅ Telegram + Threads", "tg": "✅ Telegram", "threads": "✅ Threads"}[action]
-    finish(msg, f"{done}: жарияланды")
+    finish(msg, f"{done}: жарияланды" + (f"\n⚠️ {note}" if note else ""), None, card)
     return msg["message_id"]
 
 
 def handle_message(m):
-    """Иесі жобаға жауап жазса, сол мәтін жаңа жоба болады."""
+    """Иесі жобаға жауап жазса, сол мәтін жаңа жоба болады (сурет сол күйінде қалады)."""
     if m.get("from", {}).get("id") != OWNER_ID:
         return
     replied = m.get("reply_to_message") or {}
-    if MARK in replied.get("text", "") and m.get("text"):
-        send_draft("✏️ Өңделген жоба", m["text"].strip())
+    if MARK in msg_text(replied) and m.get("text"):
+        send_draft("✏️ Өңделген жоба", m["text"].strip(), card_of(msg_text(replied)))
 
 
 def cmd_poll():
