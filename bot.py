@@ -154,8 +154,53 @@ def push_cards(message):
         print(f"push_cards қатесі: {ex}")
 
 
+SCENES = [  # (кілт сөздер, сурет сахнасы) — LLM керек емес, токен жұмсалмайды
+    (("депозит", "жинақ", "сақта"), "a glass piggy bank filled with gold coins on a growing stack of coins"),
+    (("инфляция", "баға"), "a shopping basket shrinking next to a rising price chart arrow"),
+    (("несие", "кредит", "карта", "борыш", "қарыз"), "a credit card and a heavy chain with a padlock, calculator nearby"),
+    (("пирамида", "алаяқ", "фишинг", "алдау", "қауіп"), "a magnifying glass over a warning shield, a mouse trap with a coin"),
+    (("инвест", "акция", "облигация", "биржа", "табыс"), "a green growing plant sprouting from gold coins, upward chart"),
+    (("бюджет", "шығын", "жоспар", "жазып"), "a notebook with checklist, calculator, coins and a pen on a desk"),
+    (("ақша",), "a stack of gold coins and a wallet on a table"),
+]
+
+
+def scene_for(title):
+    t = title.lower()
+    for keys, scene in SCENES:
+        if any(k in t for k in keys):
+            return scene
+    return "a wallet, gold coins and a small plant on a clean table"
+
+
+def ai_image(name, title):
+    """Тегін сурет генераторы (Pollinations, кілтсіз). Сәтсіз болса False -> карточка."""
+    import urllib.parse
+    from io import BytesIO
+    from PIL import Image
+    prompt = (f"{scene_for(title)}, personal finance illustration, modern flat 3D style, deep navy blue "
+              "background with gold accents, soft light, centered, clean, no text, no letters, no logo")
+    url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt)
+           + f"?width=1080&height=1080&nologo=true&model=flux&seed={abs(hash(name)) % 100000}")
+    for attempt in range(2):
+        try:
+            r = requests.get(url, timeout=(10, 90))
+            if r.status_code != 200 or "image" not in r.headers.get("content-type", ""):
+                raise RuntimeError(f"{r.status_code}")
+            img = Image.open(BytesIO(r.content)).convert("RGB").resize((1080, 1080))
+            os.makedirs(CARDS_DIR, exist_ok=True)
+            img.save(card_path(name), "JPEG", quality=90)
+            return True
+        except Exception as ex:
+            print(f"AI сурет жасалмады: {str(ex)[:120]}")
+            time.sleep(4)
+    return False
+
+
 def build_card(name, title, kicker, source_label=""):
-    """Карточканы жасайды, сәтсіз болса None қайтарады (пост суретсіз жалғасады)."""
+    """Алдымен Gemini суретін, болмаса Pillow карточкасын жасайды; сәтсіз болса None."""
+    if ai_image(name, title):
+        return name
     try:
         from card import make_card
         make_card(card_path(name), title, kicker, CHANNEL, source_label)
