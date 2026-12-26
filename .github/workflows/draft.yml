@@ -1,8 +1,5 @@
-name: draft
+name: draft  # ескі режим: тек қолмен іске қосылады (күндік пакет daily.yml-да)
 on:
-  schedule:
-    - cron: "0 4 * * *"    # 09:00 Алматы
-    - cron: "0 13 * * *"   # 18:00 Алматы
   workflow_dispatch:
 permissions:
   contents: write           # карточка суретін репоға жүктеу үшін
@@ -30,4 +27,3 @@ jobs:
           THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
           THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
           START_DATE: ${{ vars.START_DATE }}
-          
