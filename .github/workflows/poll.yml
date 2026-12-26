@@ -3,16 +3,18 @@ on:
   schedule:
     - cron: "*/20 4-18 * * *"   # 09:00-23:00 Алматы, әр 20 минут сайын
   workflow_dispatch:
+permissions:
+  contents: write
 concurrency:
   group: tg-bot
   cancel-in-progress: false
 jobs:
   poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: pip install requests
+      - run: pip install requests Pillow
       - run: python bot.py poll
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -20,3 +22,4 @@ jobs:
           TELEGRAM_CHANNEL: ${{ secrets.TELEGRAM_CHANNEL }}
           THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
           THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          START_DATE: ${{ vars.START_DATE }}
