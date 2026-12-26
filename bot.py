@@ -34,6 +34,9 @@ START_DATE = os.environ.get("START_DATE", "")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CARDS_DIR = os.path.join(HERE, "cards")
+STATE_DIR = os.path.join(HERE, "state")
+QUEUE_FILE = os.path.join(STATE_DIR, "queue.json")
+SLOTS = [("m", 9, "таңертең"), ("e", 18, "кеш")]   # (белгі, сағат, атауы)
 CARD_RE = re.compile(r"🖼 ([\w\-]+)")
 REPO = os.environ.get("GITHUB_REPOSITORY", "")          # Actions ішінде өздігінен беріледі
 BRANCH = os.environ.get("GITHUB_REF_NAME") or "main"
@@ -135,12 +138,14 @@ def push_cards(message):
         return
     try:
         cutoff = (datetime.date.today() - datetime.timedelta(days=14)).isoformat()
+        os.makedirs(CARDS_DIR, exist_ok=True)
+        os.makedirs(STATE_DIR, exist_ok=True)
         for fn in os.listdir(CARDS_DIR):  # 14 күннен ескі карточкаларды өшіреміз
             if fn[:10] < cutoff:
                 os.remove(os.path.join(CARDS_DIR, fn))
         _git("config", "user.name", "qarjy-bot")
         _git("config", "user.email", "bot@users.noreply.github.com")
-        _git("add", "-A", "cards")
+        _git("add", "-A", "cards", "state")
         if _git("diff", "--staged", "--quiet").returncode == 0:
             return
         _git("commit", "-m", message)
@@ -527,6 +532,155 @@ def handle_message(m):
         send_draft("✏️ Өңделген жоба", m["text"].strip(), card_of(msg_text(replied)))
 
 
+# ---------- күндік пакет: 2 постты таңертең бірге мақұлдау ----------
+
+def load_q():
+    try:
+        with open(QUEUE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_q(q):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(QUEUE_FILE, "w", encoding="utf-8") as f:
+        json.dump(q, f, ensure_ascii=False, indent=1)
+
+
+def compose_post(text, topic, day):
+    """Дайын мәтінге ресми дереккөзді қосады (мәтін өзі 380 таңбадан аспауы тиіс)."""
+    from sources import find_source
+    src = find_source(topic)
+    tail = f"\n\nДереккөз ({src[0]}): {src[1]}" if src else ""
+    return text.strip() + tail, src
+
+
+def cmd_daily(force=False):
+    from posts import POSTS
+    if not START_DATE:
+        raise SystemExit("START_DATE орнатылмаған")
+    now = datetime.datetime.now(TZ)
+    today = now.date().isoformat()
+    day = (now.date() - datetime.date.fromisoformat(START_DATE)).days
+    q = load_q()
+    if q.get("day") == today and not force:
+        print("Бүгінгі пакет бұрын жіберілген")
+        return q
+    if day < 0:
+        print("Әлі басталмады")
+        return q
+    if day >= len(POSTS):
+        notify(f"ℹ️ Дайын мәтіндер аяқталды ({len(POSTS)} күн). posts.py-ға жаңа күндер қосыңыз.")
+        return q
+    posts = []
+    for (slot, hour, label), (topic, text) in zip(SLOTS, POSTS[day]):
+        post, src = compose_post(text, topic, day)
+        name = f"{today}-{slot}"
+        card = build_card(name, topic, f"{day + 1}-күн · {label}", domain(src[1]) if src else "")
+        posts.append({"slot": slot, "hour": hour, "label": label, "topic": topic, "text": post,
+                      "card": card, "src": bool(src), "tg": False, "th": False, "tries": 0})
+    q = {"day": today, "approved": False, "skipped": False, "posts": posts, "ctl": None}
+    save_q(q)
+    push_cards(f"day {today}")
+    for p in posts:
+        warn = "" if p["src"] else f"\n{NO_SOURCE_WARN}"
+        over = len(p["text"]) - THREADS_LIMIT
+        if over > 0:
+            warn += f"\n⚠️ Threads үшін {over} таңба артық!"
+        head = f"{'🌅' if p['slot'] == 'm' else '🌆'} {p['hour']}:00 · {day + 1}-күн · {len(p['text'])}/{THREADS_LIMIT}{warn}"
+        text = f"{head}{MARK}{p['text']}"
+        if p["card"] and os.path.exists(card_path(p["card"])) and len(text) <= CAPTION_LIMIT:
+            tg_photo(OWNER_ID, card_path(p["card"]), text)
+        else:
+            tg("sendMessage", chat_id=OWNER_ID, text=text[:4000])
+    kb = {"inline_keyboard": [[{"text": "✅ Екеуін мақұлдау (Telegram + Threads)", "callback_data": "day_ok"}],
+                              [{"text": "❌ Бүгін жарияламау", "callback_data": "day_skip"}]]}
+    res = tg("sendMessage", chat_id=OWNER_ID, reply_markup=kb,
+             text=f"📅 Бүгінгі 2 пост (09:00 және 18:00). Мақұлдасаң, екеуі де өз уақытында екі арнаға жарияланады.")
+    q["ctl"] = res["message_id"]
+    save_q(q)
+    return q
+
+
+def run_due():
+    """Мақұлданған күннің уақыты келген постарын жариялайды. Қайталанса да екі рет жарияламайды."""
+    q = load_q()
+    now = datetime.datetime.now(TZ)
+    if not q or q.get("day") != now.date().isoformat() or not q.get("approved") or q.get("skipped"):
+        return False
+    changed = False
+    for p in q["posts"]:
+        if now.hour < p["hour"] or (p["tg"] and p["th"]) or p["tries"] >= 3:
+            continue
+        p["tries"] += 1
+        changed = True
+        errs = []
+        if not p["tg"]:
+            try:
+                channel_publish(p["text"], p["card"])
+                p["tg"] = True
+            except Exception as ex:
+                errs.append(f"Telegram: {str(ex)[:150]}")
+        if not p["th"]:
+            try:
+                note = threads_publish(p["text"], p["card"])
+                p["th"] = True
+                if note:
+                    errs.append(note)
+            except Exception as ex:
+                errs.append(f"Threads: {str(ex)[:150]}")
+        ok = "✅" if (p["tg"] and p["th"]) else "⚠️"
+        notify(f"{ok} {p['hour']}:00 пост: Telegram {'бар' if p['tg'] else 'жоқ'}, Threads {'бар' if p['th'] else 'жоқ'}"
+               + ("\n" + "\n".join(errs) if errs else "") + ("" if ok == "✅" or p["tries"] >= 3 else "\nҚайта талпынамын."))
+        save_q(q)
+    if changed:
+        push_cards(f"published {q['day']}")
+    return changed
+
+
+def handle_day_callback(cq):
+    q = load_q()
+    today = datetime.datetime.now(TZ).date().isoformat()
+    if q.get("day") != today:
+        tg("answerCallbackQuery", callback_query_id=cq["id"], text="Ескірген пакет", show_alert=True)
+        return
+    ok = cq["data"] == "day_ok"
+    q["approved"], q["skipped"] = ok, not ok
+    save_q(q)
+    push_cards("approval")
+    tg("answerCallbackQuery", callback_query_id=cq["id"], text="Қабылданды")
+    msg = cq["message"]
+    tg("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
+       text="✅ Мақұлданды: 09:00 және 18:00 жарияланады." if ok else "❌ Бүгін жарияланбайды.")
+
+
+def cmd_daily_run():
+    """08:00-де пакет жіберіп, мақұлдауды WAIT_MINUTES ішінде күтеді."""
+    q = cmd_daily(force=os.environ.get("FORCE") == "1")
+    deadline = time.time() + WAIT_MINUTES * 60
+    offset = None
+    while time.time() < deadline and q.get("day") and not q.get("approved") and not q.get("skipped"):
+        params = {"timeout": 25, "allowed_updates": ["callback_query"]}
+        if offset:
+            params["offset"] = offset
+        try:
+            updates = tg("getUpdates", **params)
+        except Exception as ex:
+            print(f"getUpdates error: {ex}")
+            time.sleep(5)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            cq = u.get("callback_query")
+            if cq and cq["from"]["id"] == OWNER_ID and cq["data"] in ("day_ok", "day_skip"):
+                handle_day_callback(cq)
+        q = load_q()
+    if offset:
+        tg("getUpdates", offset=offset, timeout=0)
+    run_due()
+
+
 def cmd_poll():
     updates = tg("getUpdates", timeout=0, allowed_updates=["callback_query", "message"])
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
@@ -543,7 +697,11 @@ def cmd_poll():
         last = u["update_id"]
         try:
             if "callback_query" in u:
-                handle_callback(u["callback_query"])
+                if u["callback_query"].get("data") in ("day_ok", "day_skip"):
+                    if u["callback_query"]["from"]["id"] == OWNER_ID:
+                        handle_day_callback(u["callback_query"])
+                else:
+                    handle_callback(u["callback_query"])
             elif "message" in u:
                 handle_message(u["message"])
         except Exception as ex:
@@ -554,6 +712,10 @@ def cmd_poll():
                 pass
     if last is not None:
         tg("getUpdates", offset=last + 1, timeout=0)  # өңделгенді растау
+    try:
+        run_due()
+    except Exception as ex:
+        print(f"run_due қатесі: {ex}")
 
 
 if __name__ == "__main__":
@@ -567,7 +729,16 @@ if __name__ == "__main__":
             except Exception:
                 pass
             raise
+    elif cmd == "daily":
+        try:
+            cmd_daily_run()
+        except Exception as ex:
+            try:
+                notify(f"⚠️ Күндік пакет жасалмады: {str(ex)[:300]}")
+            except Exception:
+                pass
+            raise
     elif cmd == "poll":
         cmd_poll()
     else:
-        raise SystemExit("python bot.py draft | poll")
+        raise SystemExit("python bot.py daily | poll | draft")
