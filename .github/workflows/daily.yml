@@ -1,0 +1,36 @@
+name: daily
+on:
+  schedule:
+    - cron: "0 3 * * *"    # 08:00 Алматы: күннің 2 постын бірге мақұлдауға жібереді
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Бүгінгі пакетті қайта жіберу (тест)"
+        type: boolean
+        default: false
+permissions:
+  contents: write           # карточка мен state файлын репоға жүктеу үшін
+concurrency:
+  group: tg-bot
+  cancel-in-progress: false
+jobs:
+  daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python bot.py daily
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+          TELEGRAM_CHANNEL: ${{ secrets.TELEGRAM_CHANNEL }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          START_DATE: ${{ vars.START_DATE }}
+          WAIT_MINUTES: "55"
+          FORCE: ${{ inputs.force && '1' || '' }}
