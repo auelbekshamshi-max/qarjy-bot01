@@ -561,11 +561,12 @@ def cmd_daily(force=False):
     if not START_DATE:
         raise SystemExit("START_DATE орнатылмаған")
     now = datetime.datetime.now(TZ)
-    today = now.date().isoformat()
-    day = (now.date() - datetime.date.fromisoformat(START_DATE)).days
+    target = now.date() + datetime.timedelta(days=1)   # кешке 20:00-де ЕРТЕҢГІ екі постты сұрайды
+    today = target.isoformat()
+    day = (target - datetime.date.fromisoformat(START_DATE)).days
     q = load_q()
     if q.get("day") == today and not force:
-        print("Бүгінгі пакет бұрын жіберілген")
+        print("Ертеңгі пакет бұрын жіберілген")
         return q
     if day < 0:
         print("Әлі басталмады")
@@ -595,9 +596,9 @@ def cmd_daily(force=False):
         else:
             tg("sendMessage", chat_id=OWNER_ID, text=text[:4000])
     kb = {"inline_keyboard": [[{"text": "✅ Екеуін мақұлдау (Telegram + Threads)", "callback_data": "day_ok"}],
-                              [{"text": "❌ Бүгін жарияламау", "callback_data": "day_skip"}]]}
+                              [{"text": "❌ Ертең жарияламау", "callback_data": "day_skip"}]]}
     res = tg("sendMessage", chat_id=OWNER_ID, reply_markup=kb,
-             text=f"📅 Бүгінгі 2 пост (09:00 және 18:00). Мақұлдасаң, екеуі де өз уақытында екі арнаға жарияланады.")
+             text=f"📅 Ертеңгі 2 пост (09:00 және 18:00). Мақұлдасаң, екеуі де өз уақытында екі арнаға жарияланады.")
     q["ctl"] = res["message_id"]
     save_q(q)
     return q
@@ -642,7 +643,7 @@ def run_due():
 def handle_day_callback(cq):
     q = load_q()
     today = datetime.datetime.now(TZ).date().isoformat()
-    if q.get("day") != today:
+    if not q.get("day") or q["day"] < today:
         tg("answerCallbackQuery", callback_query_id=cq["id"], text="Ескірген пакет", show_alert=True)
         return
     ok = cq["data"] == "day_ok"
@@ -652,7 +653,7 @@ def handle_day_callback(cq):
     tg("answerCallbackQuery", callback_query_id=cq["id"], text="Қабылданды")
     msg = cq["message"]
     tg("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
-       text="✅ Мақұлданды: 09:00 және 18:00 жарияланады." if ok else "❌ Бүгін жарияланбайды.")
+       text="✅ Мақұлданды: ертең 09:00 және 18:00 жарияланады." if ok else "❌ Ертең жарияланбайды.")
 
 
 def cmd_daily_run():
